@@ -180,10 +180,16 @@ void handle_client(int client_sock) {
     std::cout << "Connected to destination server " << dest_addr << ":" << dest_port << "\n";
 
 
-    // Respond to the client that the connection is established
-    const char conn_response[] = {0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    // Success reply with BND.ADDR/PORT set to the proxy's local endpoint toward the destination.
+    struct sockaddr_in bnd;
+    socklen_t bnd_len = sizeof(bnd);
+    unsigned char conn_response[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+    if (getsockname(dest_sock, reinterpret_cast<struct sockaddr*>(&bnd), &bnd_len) == 0) {
+        memcpy(&conn_response[4], &bnd.sin_addr, 4);
+        memcpy(&conn_response[8], &bnd.sin_port, 2);
+    }
     std::cerr<<"sending connect response"<<std::endl;
-    send(client_sock, conn_response, sizeof(conn_response), 0);
+    send_all(client_sock, conn_response, sizeof(conn_response));
 
     // Forward data between client and destination server
     char buffer[4096];
