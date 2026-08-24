@@ -210,7 +210,9 @@ void handle_client(int client_sock) {
             if (bytes_received <= 0) {
                 break;
             }
-            send(dest_sock, buffer, bytes_received, 0);
+            if (!send_all(dest_sock, buffer, bytes_received)) {
+                break;
+            }
         }
 
         if (FD_ISSET(dest_sock, &read_fds)) {
@@ -218,7 +220,9 @@ void handle_client(int client_sock) {
             if (bytes_received <= 0) {
                 break;
             }
-            send(client_sock, buffer, bytes_received, 0);
+            if (!send_all(client_sock, buffer, bytes_received)) {
+                break;
+            }
         }
     }
 
