@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cstring>
+#include <cerrno>
 #include <vector>
 #include <netdb.h>
 
@@ -29,6 +30,12 @@ static bool send_all(int sock, const void* buf, size_t n) {
         total += static_cast<size_t>(r);
     }
     return true;
+}
+
+// Send a SOCKS5 reply carrying the given REP code with a zeroed IPv4 BND.ADDR/PORT.
+static void send_reply(int sock, unsigned char rep) {
+    unsigned char reply[10] = {0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+    send_all(sock, reply, sizeof(reply));
 }
 
 void handle_client(int client_sock) {
@@ -71,7 +78,12 @@ void handle_client(int client_sock) {
     // Request header: VER | CMD | RSV | ATYP
     std::cerr<<"handle_client handling request "<<std::endl;
     unsigned char req[4];
-    if (!recv_all(client_sock, req, 4) || req[0] != 0x05 || req[1] != 0x01) {
+    if (!recv_all(client_sock, req, 4) || req[0] != 0x05) {
+        close(client_sock);
+        return;
+    }
+    if (req[1] != 0x01) { // only CONNECT is supported
+        send_reply(client_sock, 0x07); // command not supported
         close(client_sock);
         return;
     }
@@ -106,9 +118,11 @@ void handle_client(int client_sock) {
         dest_addr.assign(domain.data(), domain_len);
         dest_port = (port[0] << 8) | port[1];
     } else if (req[3] == 0x04) { // IPv6 address (not handled in this example)
+        send_reply(client_sock, 0x08); // address type not supported
         close(client_sock);
         return;
     } else {
+        send_reply(client_sock, 0x08); // address type not supported
         close(client_sock);
         return;
     }
@@ -125,6 +139,8 @@ void handle_client(int client_sock) {
     // Get server address info
     if (getaddrinfo(dest_addr.c_str(), nullptr, &hints, &dest_server_info) != 0) {
         std::cerr << "Error getting address info for server\n";
+        send_reply(client_sock, 0x04); // host unreachable
+        close(client_sock);
         return ;
     }
 
@@ -132,7 +148,9 @@ void handle_client(int client_sock) {
     int dest_sock = socket(dest_server_info->ai_family, dest_server_info->ai_socktype, dest_server_info->ai_protocol);
     if (dest_sock == -1) {
         std::cerr << "Error creating socket\n";
+        send_reply(client_sock, 0x01); // general SOCKS server failure
         freeaddrinfo(dest_server_info);
+        close(client_sock);
         return ;
     }
 
@@ -144,8 +162,15 @@ void handle_client(int client_sock) {
     // Connect to server
     if (connect(dest_sock, reinterpret_cast<struct sockaddr*>(&server_addr), sizeof(server_addr)) == -1) {
         std::cerr << "Error connecting to server\n";
+        unsigned char rep = 0x01; // general SOCKS server failure
+        if (errno == ECONNREFUSED) rep = 0x05;
+        else if (errno == ENETUNREACH) rep = 0x03;
+        else if (errno == EHOSTUNREACH) rep = 0x04;
+        else if (errno == ETIMEDOUT) rep = 0x06;
+        send_reply(client_sock, rep);
         close(dest_sock);
         freeaddrinfo(dest_server_info);
+        close(client_sock);
         return ;
     }
 
