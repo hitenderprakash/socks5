@@ -70,7 +70,7 @@ int main() {
     // Receive SOCKS5 connect response
     bytes_received = recv(proxy_sock, response, sizeof(response), 0);
     std::cerr<<"bytes_received in connect resp from proxy= "<<bytes_received<<std::endl;
-    if (bytes_received <= 0 || response[0] != 0x05 /*|| response[1] != 0x00*/) {
+    if (bytes_received <= 0 || response[0] != 0x05 || response[1] != 0x00) {
         std::cerr << "Error in SOCKS5 connect request\n";
         close(proxy_sock);
         return 1;
