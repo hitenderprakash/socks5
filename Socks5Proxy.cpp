@@ -6,126 +6,49 @@
 #include <cstring>
 #include <cerrno>
 #include <vector>
+#include <algorithm>
 #include <netdb.h>
 
-// Read exactly n bytes from sock into buf. Returns false if the peer closes early.
-static bool recv_all(int sock, void* buf, size_t n) {
-    size_t total = 0;
-    char* p = static_cast<char*>(buf);
-    while (total < n) {
-        int r = recv(sock, p + total, n - total, 0);
-        if (r <= 0) return false;
-        total += static_cast<size_t>(r);
-    }
-    return true;
-}
-
-// Write exactly n bytes to sock. Returns false on error or when the peer closes.
-static bool send_all(int sock, const void* buf, size_t n) {
-    size_t total = 0;
-    const char* p = static_cast<const char*>(buf);
-    while (total < n) {
-        int r = send(sock, p + total, n - total, 0);
-        if (r <= 0) return false;
-        total += static_cast<size_t>(r);
-    }
-    return true;
-}
-
-// Send a SOCKS5 reply carrying the given REP code with a zeroed IPv4 BND.ADDR/PORT.
-static void send_reply(int sock, unsigned char rep) {
-    unsigned char reply[10] = {0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
-    send_all(sock, reply, sizeof(reply));
-}
+#include "socks5.hpp"
 
 void handle_client(int client_sock) {
     std::cerr<<"handle_client"<<std::endl;
 
-    // Greeting: VER | NMETHODS | METHODS[NMETHODS]
-    unsigned char ver_nmethods[2];
-    if (!recv_all(client_sock, ver_nmethods, 2) || ver_nmethods[0] != 0x05) {
+    // Method negotiation: read greeting, require NO_AUTH.
+    std::vector<uint8_t> methods;
+    if (!socks5::recv_greeting(client_sock, methods)) {
         std::cerr<<"handle_client not proper handshake "<<std::endl;
         close(client_sock);
         return;
     }
-    int nmethods = ver_nmethods[1];
-    std::vector<unsigned char> methods(nmethods);
-    if (nmethods > 0 && !recv_all(client_sock, methods.data(), nmethods)) {
-        std::cerr<<"handle_client truncated handshake "<<std::endl;
-        close(client_sock);
-        return;
-    }
-    bool no_auth = false;
-    for (int i = 0; i < nmethods; ++i) {
-        if (methods[i] == 0x00) {
-            no_auth = true;
-            break;
-        }
-    }
+    bool no_auth = std::find(methods.begin(), methods.end(), socks5::METHOD_NO_AUTH) != methods.end();
     if (!no_auth) {
         std::cerr<<"handle_client no NO_AUTH method offered "<<std::endl;
-        const unsigned char no_method[] = {0x05, 0xFF};
-        send_all(client_sock, no_method, sizeof(no_method));
+        socks5::send_method_selection(client_sock, socks5::METHOD_NO_ACCEPTABLE);
         close(client_sock);
         return;
     }
+    socks5::send_method_selection(client_sock, socks5::METHOD_NO_AUTH);
 
-    // Respond to the SOCKS5 handshake
-    const unsigned char response[] = {0x05, 0x00};
-    std::cerr<<"handle_client handshake response= "<<std::endl;
-    send_all(client_sock, response, sizeof(response));
-
-    // Request header: VER | CMD | RSV | ATYP
-    std::cerr<<"handle_client handling request "<<std::endl;
-    unsigned char req[4];
-    if (!recv_all(client_sock, req, 4) || req[0] != 0x05) {
+    // CONNECT request.
+    socks5::Request req;
+    if (!socks5::recv_request(client_sock, req)) {
+        std::cerr<<"handle_client bad request "<<std::endl;
         close(client_sock);
         return;
     }
-    if (req[1] != 0x01) { // only CONNECT is supported
-        send_reply(client_sock, 0x07); // command not supported
+    if (req.cmd != socks5::CMD_CONNECT) {
+        socks5::send_reply(client_sock, socks5::REP_COMMAND_NOT_SUPPORTED);
         close(client_sock);
         return;
     }
-
-    // Extract destination address and port from the connect request
-    std::string dest_addr;
-    uint16_t dest_port = 0;
-    if (req[3] == 0x01) { // IPv4 address
-        unsigned char addr[4];
-        unsigned char port[2];
-        if (!recv_all(client_sock, addr, sizeof(addr)) || !recv_all(client_sock, port, sizeof(port))) {
-            close(client_sock);
-            return;
-        }
-        char ip_addr[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, addr, ip_addr, sizeof(ip_addr));
-        dest_addr = ip_addr;
-        // Port arrives in network byte order (big-endian).
-        dest_port = (port[0] << 8) | port[1];
-    } else if (req[3] == 0x03) { // Domain name
-        unsigned char domain_len;
-        if (!recv_all(client_sock, &domain_len, 1)) {
-            close(client_sock);
-            return;
-        }
-        std::vector<char> domain(domain_len);
-        unsigned char port[2];
-        if (!recv_all(client_sock, domain.data(), domain_len) || !recv_all(client_sock, port, sizeof(port))) {
-            close(client_sock);
-            return;
-        }
-        dest_addr.assign(domain.data(), domain_len);
-        dest_port = (port[0] << 8) | port[1];
-    } else if (req[3] == 0x04) { // IPv6 address (not handled in this example)
-        send_reply(client_sock, 0x08); // address type not supported
-        close(client_sock);
-        return;
-    } else {
-        send_reply(client_sock, 0x08); // address type not supported
+    if (req.atyp != socks5::ATYP_IPV4 && req.atyp != socks5::ATYP_DOMAIN) {
+        socks5::send_reply(client_sock, socks5::REP_ATYP_NOT_SUPPORTED);
         close(client_sock);
         return;
     }
+    const std::string& dest_addr = req.addr;
+    uint16_t dest_port = req.port;
     std::cerr<<"handle_client dest address= "<<dest_addr <<" "<<dest_port<<std::endl;
 
 
@@ -139,7 +62,7 @@ void handle_client(int client_sock) {
     // Get server address info
     if (getaddrinfo(dest_addr.c_str(), nullptr, &hints, &dest_server_info) != 0) {
         std::cerr << "Error getting address info for server\n";
-        send_reply(client_sock, 0x04); // host unreachable
+        socks5::send_reply(client_sock, socks5::REP_HOST_UNREACHABLE);
         close(client_sock);
         return ;
     }
@@ -148,7 +71,7 @@ void handle_client(int client_sock) {
     int dest_sock = socket(dest_server_info->ai_family, dest_server_info->ai_socktype, dest_server_info->ai_protocol);
     if (dest_sock == -1) {
         std::cerr << "Error creating socket\n";
-        send_reply(client_sock, 0x01); // general SOCKS server failure
+        socks5::send_reply(client_sock, socks5::REP_GENERAL_FAILURE);
         freeaddrinfo(dest_server_info);
         close(client_sock);
         return ;
@@ -162,12 +85,12 @@ void handle_client(int client_sock) {
     // Connect to server
     if (connect(dest_sock, reinterpret_cast<struct sockaddr*>(&server_addr), sizeof(server_addr)) == -1) {
         std::cerr << "Error connecting to server\n";
-        unsigned char rep = 0x01; // general SOCKS server failure
-        if (errno == ECONNREFUSED) rep = 0x05;
-        else if (errno == ENETUNREACH) rep = 0x03;
-        else if (errno == EHOSTUNREACH) rep = 0x04;
-        else if (errno == ETIMEDOUT) rep = 0x06;
-        send_reply(client_sock, rep);
+        uint8_t rep = socks5::REP_GENERAL_FAILURE;
+        if (errno == ECONNREFUSED) rep = socks5::REP_CONNECTION_REFUSED;
+        else if (errno == ENETUNREACH) rep = socks5::REP_NETWORK_UNREACHABLE;
+        else if (errno == EHOSTUNREACH) rep = socks5::REP_HOST_UNREACHABLE;
+        else if (errno == ETIMEDOUT) rep = socks5::REP_TTL_EXPIRED;
+        socks5::send_reply(client_sock, rep);
         close(dest_sock);
         freeaddrinfo(dest_server_info);
         close(client_sock);
@@ -183,13 +106,10 @@ void handle_client(int client_sock) {
     // Success reply with BND.ADDR/PORT set to the proxy's local endpoint toward the destination.
     struct sockaddr_in bnd;
     socklen_t bnd_len = sizeof(bnd);
-    unsigned char conn_response[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
-    if (getsockname(dest_sock, reinterpret_cast<struct sockaddr*>(&bnd), &bnd_len) == 0) {
-        memcpy(&conn_response[4], &bnd.sin_addr, 4);
-        memcpy(&conn_response[8], &bnd.sin_port, 2);
-    }
+    std::memset(&bnd, 0, sizeof(bnd));
+    getsockname(dest_sock, reinterpret_cast<struct sockaddr*>(&bnd), &bnd_len);
     std::cerr<<"sending connect response"<<std::endl;
-    send_all(client_sock, conn_response, sizeof(conn_response));
+    socks5::send_reply(client_sock, socks5::REP_SUCCESS, bnd.sin_addr.s_addr, bnd.sin_port);
 
     // Forward data between client and destination server
     char buffer[4096];
@@ -210,7 +130,7 @@ void handle_client(int client_sock) {
             if (bytes_received <= 0) {
                 break;
             }
-            if (!send_all(dest_sock, buffer, bytes_received)) {
+            if (!socks5::send_all(dest_sock, buffer, bytes_received)) {
                 break;
             }
         }
@@ -220,7 +140,7 @@ void handle_client(int client_sock) {
             if (bytes_received <= 0) {
                 break;
             }
-            if (!send_all(client_sock, buffer, bytes_received)) {
+            if (!socks5::send_all(client_sock, buffer, bytes_received)) {
                 break;
             }
         }

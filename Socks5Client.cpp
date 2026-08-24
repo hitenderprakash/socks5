@@ -7,6 +7,8 @@
 #include <netdb.h>
 #include <vector>
 
+#include "socks5.hpp"
+
 int main() {
     int proxy_sock;
     struct sockaddr_in proxy_addr;
@@ -32,51 +34,33 @@ int main() {
         return 1;
     }
 
-    // Send SOCKS5 handshake
-    const char handshake[] = {0x05, 0x01, 0x00};
-    send(proxy_sock, handshake, sizeof(handshake), 0);
-
-    // Receive SOCKS5 handshake response
-    char response[1024];
-    int bytes_received = recv(proxy_sock, response, sizeof(response), 0);
-    std::cerr<<"socks5 connect response byte_received = "<<bytes_received<<std::endl;
-    if (bytes_received <= 0 || response[0] != 0x05 || response[1] != 0x00) {
+    // SOCKS5 method negotiation (offer NO_AUTH).
+    if (!socks5::send_greeting(proxy_sock) ||
+        socks5::recv_method_selection(proxy_sock) != socks5::METHOD_NO_AUTH) {
         std::cerr << "Error in SOCKS5 handshake\n";
         close(proxy_sock);
         return 1;
     }
 
-    // Prepare SOCKS5 connect request
+    // SOCKS5 CONNECT request to the destination through the proxy.
     const char* host = "localhost";
-    const char* port_str = "5556"; // Destination port
-    uint16_t port = static_cast<uint16_t>(std::atoi(port_str));
-
-    std::vector<uint8_t> socks5_request;
-    socks5_request.push_back(0x05); // SOCKS version 5
-    socks5_request.push_back(0x01); // Command: connect
-    socks5_request.push_back(0x00); // Reserved
-    socks5_request.push_back(0x03); // Address type: domain name
-    socks5_request.push_back(strlen(host)); // Length of domain name
-    for (size_t i = 0; i < strlen(host); ++i) {
-        socks5_request.push_back(host[i]); // Domain name
+    uint16_t port = 5556; // Destination port
+    if (!socks5::send_connect_domain(proxy_sock, host, port)) {
+        std::cerr << "Error sending SOCKS5 connect request\n";
+        close(proxy_sock);
+        return 1;
     }
-    // Port in network byte order (big-endian): high byte first
-    socks5_request.push_back(port >> 8); // Port high byte
-    socks5_request.push_back(port & 0xFF); // Port low byte
 
-    // Send SOCKS5 connect request through proxy
-    send(proxy_sock, socks5_request.data(), socks5_request.size(), 0);
-
-    // Receive SOCKS5 connect response
-    bytes_received = recv(proxy_sock, response, sizeof(response), 0);
-    std::cerr<<"bytes_received in connect resp from proxy= "<<bytes_received<<std::endl;
-    if (bytes_received <= 0 || response[0] != 0x05 || response[1] != 0x00) {
-        std::cerr << "Error in SOCKS5 connect request\n";
+    uint8_t rep;
+    if (!socks5::recv_reply(proxy_sock, rep) || rep != socks5::REP_SUCCESS) {
+        std::cerr << "Error in SOCKS5 connect request, REP=" << static_cast<int>(rep) << "\n";
         close(proxy_sock);
         return 1;
     }
 
     // Now you can send your actual application data through the proxy
+    char response[1024];
+    int bytes_received;
 
     // Send data after SOCKS5 connection is established
     for(int i =0 ; i<10; ++i){
