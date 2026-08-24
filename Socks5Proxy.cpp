@@ -7,54 +7,71 @@
 #include <vector>
 #include <netdb.h>
 
+// Read exactly n bytes from sock into buf. Returns false if the peer closes early.
+static bool recv_all(int sock, void* buf, size_t n) {
+    size_t total = 0;
+    char* p = static_cast<char*>(buf);
+    while (total < n) {
+        int r = recv(sock, p + total, n - total, 0);
+        if (r <= 0) return false;
+        total += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+// Write exactly n bytes to sock. Returns false on error or when the peer closes.
+static bool send_all(int sock, const void* buf, size_t n) {
+    size_t total = 0;
+    const char* p = static_cast<const char*>(buf);
+    while (total < n) {
+        int r = send(sock, p + total, n - total, 0);
+        if (r <= 0) return false;
+        total += static_cast<size_t>(r);
+    }
+    return true;
+}
+
 void handle_client(int client_sock) {
     std::cerr<<"handle_client"<<std::endl;
-    char buffer[1024];
-    int bytes_received = recv(client_sock, buffer, sizeof(buffer), 0);
-    std::cerr<<"handle_client byte received= "<<bytes_received<<std::endl;
-    if (bytes_received <= 0) {
-        close(client_sock);
-        return;
-    }
 
-    // Check if it's a SOCKS5 handshake request: VER | NMETHODS | METHODS[NMETHODS]
-    if (bytes_received < 3 || buffer[0] != 0x05) {
+    // Greeting: VER | NMETHODS | METHODS[NMETHODS]
+    unsigned char ver_nmethods[2];
+    if (!recv_all(client_sock, ver_nmethods, 2) || ver_nmethods[0] != 0x05) {
         std::cerr<<"handle_client not proper handshake "<<std::endl;
         close(client_sock);
         return;
     }
-    int nmethods = static_cast<unsigned char>(buffer[1]);
-    if (bytes_received < 2 + nmethods) {
+    int nmethods = ver_nmethods[1];
+    std::vector<unsigned char> methods(nmethods);
+    if (nmethods > 0 && !recv_all(client_sock, methods.data(), nmethods)) {
         std::cerr<<"handle_client truncated handshake "<<std::endl;
         close(client_sock);
         return;
     }
     bool no_auth = false;
     for (int i = 0; i < nmethods; ++i) {
-        if (static_cast<unsigned char>(buffer[2 + i]) == 0x00) {
+        if (methods[i] == 0x00) {
             no_auth = true;
             break;
         }
     }
     if (!no_auth) {
         std::cerr<<"handle_client no NO_AUTH method offered "<<std::endl;
-        const char no_method[] = {0x05, (char)0xFF};
-        send(client_sock, no_method, sizeof(no_method), 0);
+        const unsigned char no_method[] = {0x05, 0xFF};
+        send_all(client_sock, no_method, sizeof(no_method));
         close(client_sock);
         return;
     }
 
     // Respond to the SOCKS5 handshake
-    const char response[] = {0x05, 0x00};
+    const unsigned char response[] = {0x05, 0x00};
     std::cerr<<"handle_client handshake response= "<<std::endl;
-    send(client_sock, response, sizeof(response), 0);
+    send_all(client_sock, response, sizeof(response));
 
-    // Receive the SOCKS5 connect request
-    bytes_received = recv(client_sock, buffer, sizeof(buffer), 0);
+    // Request header: VER | CMD | RSV | ATYP
     std::cerr<<"handle_client handling request "<<std::endl;
-    std::cerr<<"handle_client byte received= "<<bytes_received<<std::endl;
-    // Request: VER | CMD | RSV | ATYP | ADDR | PORT (min 4 header bytes)
-    if (bytes_received < 4 || buffer[0] != 0x05 || buffer[1] != 0x01) {
+    unsigned char req[4];
+    if (!recv_all(client_sock, req, 4) || req[0] != 0x05 || req[1] != 0x01) {
         close(client_sock);
         return;
     }
@@ -62,25 +79,33 @@ void handle_client(int client_sock) {
     // Extract destination address and port from the connect request
     std::string dest_addr;
     uint16_t dest_port = 0;
-    if (buffer[3] == 0x01) { // IPv4 address
-        if (bytes_received < 10) { // 4 header + 4 addr + 2 port
+    if (req[3] == 0x01) { // IPv4 address
+        unsigned char addr[4];
+        unsigned char port[2];
+        if (!recv_all(client_sock, addr, sizeof(addr)) || !recv_all(client_sock, port, sizeof(port))) {
             close(client_sock);
             return;
         }
         char ip_addr[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &buffer[4], ip_addr, sizeof(ip_addr));
+        inet_ntop(AF_INET, addr, ip_addr, sizeof(ip_addr));
         dest_addr = ip_addr;
-        // Port arrives in network byte order (big-endian) at buffer[8..9]
-        dest_port = (static_cast<unsigned char>(buffer[8]) << 8) | static_cast<unsigned char>(buffer[9]);
-    } else if (buffer[3] == 0x03) { // Domain name
-        int domain_len = static_cast<unsigned char>(buffer[4]);
-        if (bytes_received < 5 + domain_len + 2) { // header + len byte + domain + port
+        // Port arrives in network byte order (big-endian).
+        dest_port = (port[0] << 8) | port[1];
+    } else if (req[3] == 0x03) { // Domain name
+        unsigned char domain_len;
+        if (!recv_all(client_sock, &domain_len, 1)) {
             close(client_sock);
             return;
         }
-        dest_addr.assign(&buffer[5], domain_len);
-        dest_port = (static_cast<unsigned char>(buffer[5 + domain_len]) << 8) | static_cast<unsigned char>(buffer[5 + domain_len + 1]);
-    } else if (buffer[3] == 0x04) { // IPv6 address (not handled in this example)
+        std::vector<char> domain(domain_len);
+        unsigned char port[2];
+        if (!recv_all(client_sock, domain.data(), domain_len) || !recv_all(client_sock, port, sizeof(port))) {
+            close(client_sock);
+            return;
+        }
+        dest_addr.assign(domain.data(), domain_len);
+        dest_port = (port[0] << 8) | port[1];
+    } else if (req[3] == 0x04) { // IPv6 address (not handled in this example)
         close(client_sock);
         return;
     } else {
@@ -136,6 +161,8 @@ void handle_client(int client_sock) {
     send(client_sock, conn_response, sizeof(conn_response), 0);
 
     // Forward data between client and destination server
+    char buffer[4096];
+    int bytes_received;
     while (true) {
         fd_set read_fds;
         FD_ZERO(&read_fds);
