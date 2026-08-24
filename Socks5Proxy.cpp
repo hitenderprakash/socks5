@@ -17,9 +17,29 @@ void handle_client(int client_sock) {
         return;
     }
 
-    // Check if it's a SOCKS5 handshake request
-    if (buffer[0] != 0x05 || buffer[1] != 0x01 || buffer[2] != 0x00) {
+    // Check if it's a SOCKS5 handshake request: VER | NMETHODS | METHODS[NMETHODS]
+    if (bytes_received < 3 || buffer[0] != 0x05) {
         std::cerr<<"handle_client not proper handshake "<<std::endl;
+        close(client_sock);
+        return;
+    }
+    int nmethods = static_cast<unsigned char>(buffer[1]);
+    if (bytes_received < 2 + nmethods) {
+        std::cerr<<"handle_client truncated handshake "<<std::endl;
+        close(client_sock);
+        return;
+    }
+    bool no_auth = false;
+    for (int i = 0; i < nmethods; ++i) {
+        if (static_cast<unsigned char>(buffer[2 + i]) == 0x00) {
+            no_auth = true;
+            break;
+        }
+    }
+    if (!no_auth) {
+        std::cerr<<"handle_client no NO_AUTH method offered "<<std::endl;
+        const char no_method[] = {0x05, (char)0xFF};
+        send(client_sock, no_method, sizeof(no_method), 0);
         close(client_sock);
         return;
     }
@@ -33,7 +53,8 @@ void handle_client(int client_sock) {
     bytes_received = recv(client_sock, buffer, sizeof(buffer), 0);
     std::cerr<<"handle_client handling request "<<std::endl;
     std::cerr<<"handle_client byte received= "<<bytes_received<<std::endl;
-    if (bytes_received <= 0 || buffer[1] != 0x01) {
+    // Request: VER | CMD | RSV | ATYP | ADDR | PORT (min 4 header bytes)
+    if (bytes_received < 4 || buffer[0] != 0x05 || buffer[1] != 0x01) {
         close(client_sock);
         return;
     }
@@ -42,14 +63,23 @@ void handle_client(int client_sock) {
     std::string dest_addr;
     uint16_t dest_port = 0;
     if (buffer[3] == 0x01) { // IPv4 address
-        char ip_addr[4];
-        memcpy(ip_addr, &buffer[4], 4);
-        dest_addr = inet_ntoa(*reinterpret_cast<struct in_addr*>(ip_addr));
-        memcpy(&dest_port, &buffer[8], 2);
+        if (bytes_received < 10) { // 4 header + 4 addr + 2 port
+            close(client_sock);
+            return;
+        }
+        char ip_addr[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &buffer[4], ip_addr, sizeof(ip_addr));
+        dest_addr = ip_addr;
+        // Port arrives in network byte order (big-endian) at buffer[8..9]
+        dest_port = (static_cast<unsigned char>(buffer[8]) << 8) | static_cast<unsigned char>(buffer[9]);
     } else if (buffer[3] == 0x03) { // Domain name
-        int domain_len = buffer[4];
+        int domain_len = static_cast<unsigned char>(buffer[4]);
+        if (bytes_received < 5 + domain_len + 2) { // header + len byte + domain + port
+            close(client_sock);
+            return;
+        }
         dest_addr.assign(&buffer[5], domain_len);
-        memcpy(&dest_port, &buffer[5 + domain_len], 2);
+        dest_port = (static_cast<unsigned char>(buffer[5 + domain_len]) << 8) | static_cast<unsigned char>(buffer[5 + domain_len + 1]);
     } else if (buffer[3] == 0x04) { // IPv6 address (not handled in this example)
         close(client_sock);
         return;
@@ -75,7 +105,7 @@ void handle_client(int client_sock) {
 
     // Create socket
     int dest_sock = socket(dest_server_info->ai_family, dest_server_info->ai_socktype, dest_server_info->ai_protocol);
-    if (client_sock == -1) {
+    if (dest_sock == -1) {
         std::cerr << "Error creating socket\n";
         freeaddrinfo(dest_server_info);
         return ;

@@ -49,7 +49,7 @@ int main() {
     // Prepare SOCKS5 connect request
     const char* host = "localhost";
     const char* port_str = "5556"; // Destination port
-    uint16_t port = htons(std::atoi(port_str));
+    uint16_t port = static_cast<uint16_t>(std::atoi(port_str));
 
     std::vector<uint8_t> socks5_request;
     socks5_request.push_back(0x05); // SOCKS version 5
@@ -60,6 +60,7 @@ int main() {
     for (size_t i = 0; i < strlen(host); ++i) {
         socks5_request.push_back(host[i]); // Domain name
     }
+    // Port in network byte order (big-endian): high byte first
     socks5_request.push_back(port >> 8); // Port high byte
     socks5_request.push_back(port & 0xFF); // Port low byte
 
@@ -87,8 +88,8 @@ int main() {
             return 1;
         }
         //recv resp
-        bytes_received = recv(proxy_sock, response, sizeof(response), 0);
-        if (bytes_received == -1) {
+        bytes_received = recv(proxy_sock, response, sizeof(response) - 1, 0);
+        if (bytes_received <= 0) {
             std::cerr << "Error receiving response\n";
             close(proxy_sock);
             return 1;

@@ -50,12 +50,16 @@ int main() {
         while(true){
             char buffer[1024]={0};
 
-            int bytes_received = recv(client_sock, buffer, sizeof(buffer), 0);
+            int bytes_received = recv(client_sock, buffer, sizeof(buffer) - 1, 0);
             if (bytes_received == -1) {
                 std::cerr << "Error receiving data\n";
                 close(client_sock);
                 close(server_sock);
                 return 1;
+            }
+            if (bytes_received == 0) {
+                std::cout << "Client disconnected" << std::endl;
+                break;
             }
 
             // Null-terminate the received data
